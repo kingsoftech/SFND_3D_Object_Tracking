@@ -1,8 +1,120 @@
 
 #include <numeric>
 #include "matching2D.hpp"
+#include <opencv2/dnn.hpp>
 
 using namespace std;
+
+void detKeypointsHarris(vector<cv::KeyPoint>& keypoints, cv::Mat& img, bool bVis)
+{
+    cv::Mat dst = cv::Mat::zeros(img.size(), CV_32FC1);
+    cv::cornerHarris(img, dst, 2, 3, 0.04);
+    cv::normalize(dst, dst, 0, 255, cv::NORM_MINMAX);
+
+    vector<cv::KeyPoint> candidates;
+    for (int y = 0; y < dst.rows; ++y)
+    {
+        for (int x = 0; x < dst.cols; ++x)
+        {
+            if (dst.at<float>(y, x) > 25.0f)
+            {
+                candidates.emplace_back(cv::Point2f(static_cast<float>(x),
+                                                    static_cast<float>(y)),
+                                        2.0f, -1, dst.at<float>(y, x));
+            }
+        }
+    }
+
+    sort(candidates.begin(), candidates.end(),
+         [](const cv::KeyPoint& first, const cv::KeyPoint& second) {
+             return first.response > second.response;
+         });
+    if (candidates.size() > 5000)
+    {
+        candidates.resize(5000);
+    }
+
+    vector<cv::KeyPoint> suppressed = candidates;
+    vector<float> responses;
+    responses.reserve(suppressed.size());
+    for (const cv::KeyPoint& candidate : suppressed)
+    {
+        responses.push_back(candidate.response);
+    }
+
+    vector<int> indices;
+    vector<cv::Rect> boxes;
+    boxes.reserve(suppressed.size());
+    for (const cv::KeyPoint& candidate : suppressed)
+    {
+        int radius = 2;
+        boxes.emplace_back(
+            cv::Rect(static_cast<int>(candidate.pt.x) - radius,
+                     static_cast<int>(candidate.pt.y) - radius,
+                     2 * radius + 1,
+                     2 * radius + 1));
+    }
+    cv::dnn::NMSBoxes(boxes, responses, 0.01f, 0.3f, indices);
+
+    candidates.clear();
+    candidates.reserve(indices.size());
+    for (int index : indices)
+    {
+        candidates.push_back(suppressed[index]);
+    }
+    cv::KeyPointsFilter::retainBest(candidates, 250);
+    keypoints = candidates;
+
+    if (bVis)
+    {
+        cv::Mat visImage = img.clone();
+        cv::drawKeypoints(img, keypoints, visImage, cv::Scalar::all(-1),
+                          cv::DrawMatchesFlags::DRAW_RICH_KEYPOINTS);
+        cv::imshow("Harris Corner Detector Results", visImage);
+        cv::waitKey(0);
+    }
+}
+
+void detKeypointsModern(vector<cv::KeyPoint>& keypoints, cv::Mat& img,
+                        string detectorType, bool bVis)
+{
+    cv::Ptr<cv::FeatureDetector> detector;
+    if (detectorType == "FAST")
+    {
+        detector = cv::FastFeatureDetector::create();
+    }
+    else if (detectorType == "BRISK")
+    {
+        detector = cv::BRISK::create();
+    }
+    else if (detectorType == "ORB")
+    {
+        detector = cv::ORB::create();
+    }
+    else if (detectorType == "AKAZE")
+    {
+        detector = cv::AKAZE::create();
+    }
+    else if (detectorType == "SIFT")
+    {
+        detector = cv::SIFT::create();
+    }
+    else
+    {
+        throw runtime_error("Unsupported detector type: " + detectorType);
+    }
+
+    detector->detect(img, keypoints);
+
+    if (bVis)
+    {
+        cv::Mat visImage = img.clone();
+        cv::drawKeypoints(img, keypoints, visImage, cv::Scalar::all(-1),
+                          cv::DrawMatchesFlags::DRAW_RICH_KEYPOINTS);
+        cv::imshow(detectorType + " Detector Results", visImage);
+        cv::waitKey(0);
+    }
+}
 
 // Find best matches for keypoints in two camera images based on several matching methods
 void matchDescriptors(std::vector<cv::KeyPoint> &kPtsSource, std::vector<cv::KeyPoint> &kPtsRef, cv::Mat &descSource, cv::Mat &descRef,
@@ -14,12 +126,23 @@ void matchDescriptors(std::vector<cv::KeyPoint> &kPtsSource, std::vector<cv::Key
 
     if (matcherType.compare("MAT_BF") == 0)
     {
-        int normType = cv::NORM_HAMMING;
+        int normType = descSource.type() == CV_32F ? cv::NORM_L2 : cv::NORM_HAMMING;
         matcher = cv::BFMatcher::create(normType, crossCheck);
     }
     else if (matcherType.compare("MAT_FLANN") == 0)
     {
-        // ...
+        if (descSource.type() == CV_32F)
+        {
+            matcher = cv::FlannBasedMatcher::create();
+        }
+        else
+        {
+            cv::Ptr<cv::flann::IndexParams> indexParams =
+                cv::makePtr<cv::flann::LshIndexParams>(12, 20, 2);
+            cv::Ptr<cv::flann::SearchParams> searchParams =
+                cv::makePtr<cv::flann::SearchParams>(50);
+            matcher = cv::makePtr<cv::FlannBasedMatcher>(indexParams, searchParams);
+        }
     }
 
     // perform matching task
@@ -30,8 +153,17 @@ void matchDescriptors(std::vector<cv::KeyPoint> &kPtsSource, std::vector<cv::Key
     }
     else if (selectorType.compare("SEL_KNN") == 0)
     { // k nearest neighbors (k=2)
-
-        // ...
+        vector<vector<cv::DMatch>> knnMatches;
+        matcher->knnMatch(descSource, descRef, knnMatches, 2);
+        matches.clear();
+        for (const auto& neighbors : knnMatches)
+        {
+            if (neighbors.size() == 2 &&
+                neighbors[0].distance < 0.8 * neighbors[1].distance)
+            {
+                matches.push_back(neighbors[0]);
+            }
+        }
     }
 }
 
@@ -49,10 +181,33 @@ void descKeypoints(vector<cv::KeyPoint> &keypoints, cv::Mat &img, cv::Mat &descr
 
         extractor = cv::BRISK::create(threshold, octaves, patternScale);
     }
+    else if (descriptorType.compare("BRIEF") == 0)
+    {
+        extractor = cv::xfeatures2d::BriefDescriptorExtractor::create();
+    }
+    else if (descriptorType.compare("ORB") == 0)
+    {
+        extractor = cv::ORB::create();
+    }
+    else if (descriptorType.compare("FREAK") == 0)
+    {
+        extractor = cv::xfeatures2d::FREAK::create();
+    }
+    else if (descriptorType.compare("AKAZE") == 0)
+    {
+        extractor = cv::AKAZE::create();
+    }
+    else if (descriptorType.compare("SIFT") == 0)
+    {
+#if CV_VERSION_MAJOR >= 4
+        extractor = cv::SIFT::create();
+#else
+        throw runtime_error("SIFT descriptor requires OpenCV 4");
+#endif
+    }
     else
     {
-
-        //...
+        throw runtime_error("Unsupported descriptor type: " + descriptorType);
     }
 
     // perform feature description
